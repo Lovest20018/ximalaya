@@ -160,7 +160,24 @@ jobs:
             exit 0
           }
 
-          # Sync README.md with absolute URLs for logo and license notice
+          # Sync SUMMARY and README.md with absolute URLs for logo and license notice
+          $summaryText = "喜马拉雅净化模块：跳过开屏与商业频控弹窗、清理推广横幅、自定义隐藏底栏，适配 10.0.0.3+。"
+          $summaryB64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($summaryText))
+
+          $prevEap = $ErrorActionPreference
+          $ErrorActionPreference = 'Continue'
+          $summarySha = (gh api "repos/$lspRepo/contents/SUMMARY" --jq ".sha" 2>$null)
+          $ErrorActionPreference = $prevEap
+
+          $summaryPayload = @{
+            message = "Sync SUMMARY for $tag"
+            content = $summaryB64
+          }
+          if ($summarySha) {
+            $summaryPayload.sha = $summarySha.Trim()
+          }
+          ($summaryPayload | ConvertTo-Json -Compress) | gh api -X PUT "repos/$lspRepo/contents/SUMMARY" --input - *> $null
+
           $readme = Get-Content -LiteralPath "README.md" -Raw -Encoding UTF8
           $readme = $readme.Replace('src="assets/logo.png"', 'src="https://raw.githubusercontent.com/Lovest20018/ximalaya/main/assets/logo.png"')
           $readme = $readme.Replace('(LICENSES/NOTICE.md)', '(https://github.com/Lovest20018/ximalaya/blob/main/LICENSES/NOTICE.md)')
@@ -188,10 +205,11 @@ jobs:
           $relExists = ($LASTEXITCODE -eq 0)
           $ErrorActionPreference = $prevEap
 
+          $lspTitle = $env:VERSION_NAME
           if ($relExists) {
             gh release upload $lspTag $apkPath --repo $lspRepo --clobber
-            gh release edit $lspTag --repo $lspRepo --title "Qomolangma Plus $tag" --notes-file $notesFile
+            gh release edit $lspTag --repo $lspRepo --title $lspTitle --notes-file $notesFile
           } else {
-            gh release create $lspTag $apkPath --repo $lspRepo --title "Qomolangma Plus $tag" --notes-file $notesFile
+            gh release create $lspTag $apkPath --repo $lspRepo --title $lspTitle --notes-file $notesFile
           }
           Write-Host "Synced release $lspTag to https://github.com/$lspRepo"
