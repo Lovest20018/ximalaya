@@ -62,10 +62,13 @@ jobs:
           $ksPath = ".build\release.jks"
           $passPath = ".build\release.pass"
           if ($env:SIGNING_KEY_BASE64 -and $env:SIGNING_ALIAS -and $env:SIGNING_PASSWORD) {
-            [IO.File]::WriteAllBytes((Join-Path (Get-Location) $ksPath), [Convert]::FromBase64String($env:SIGNING_KEY_BASE64.Trim()))
-            Set-Content -LiteralPath $passPath -Value $env:SIGNING_PASSWORD -NoNewline
+            $b64Clean = ($env:SIGNING_KEY_BASE64 -replace '\s+', '')
+            $ksBytes = [Convert]::FromBase64String($b64Clean)
+            [IO.File]::WriteAllBytes((Join-Path (Get-Location) $ksPath), $ksBytes)
+            $passClean = $env:SIGNING_PASSWORD.Trim()
+            [IO.File]::WriteAllText((Join-Path (Get-Location) $passPath), $passClean, (New-Object System.Text.UTF8Encoding($false)))
             $alias = $env:SIGNING_ALIAS.Trim()
-            Write-Host "Using permanent repository signing secrets (alias=$alias)."
+            Write-Host "Using permanent repository signing secrets (alias=$alias, keystoreBytes=$($ksBytes.Length), passLen=$($passClean.Length))."
           } else {
             $alias = "qomolangma_plus"
             $pass = "qomolangma-release"
