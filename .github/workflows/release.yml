@@ -51,32 +51,50 @@ jobs:
           SIGNING_ALIAS: ${{ secrets.SIGNING_ALIAS }}
           SIGNING_PASSWORD: ${{ secrets.SIGNING_PASSWORD }}
         run: |
+          [xml]$manifest = Get-Content -LiteralPath "src\main\AndroidManifest.xml" -Encoding UTF8
+          $ns = "http://schemas.android.com/apk/res/android"
+          $pkgName = $manifest.manifest.package
+          $verCode = $manifest.manifest.GetAttribute("versionCode", $ns)
+          $verName = $manifest.manifest.GetAttribute("versionName", $ns)
+          Write-Host "Manifest metadata: package=$pkgName versionCode=$verCode versionName=$verName"
+
           New-Item -ItemType Directory -Force -Path ".build" | Out-Null
           $ksPath = ".build\release.jks"
           $passPath = ".build\release.pass"
           if ($env:SIGNING_KEY_BASE64 -and $env:SIGNING_ALIAS -and $env:SIGNING_PASSWORD) {
-            [IO.File]::WriteAllBytes((Join-Path (Get-Location) $ksPath), [Convert]::FromBase64String($env:SIGNING_KEY_BASE64))
+            [IO.File]::WriteAllBytes((Join-Path (Get-Location) $ksPath), [Convert]::FromBase64String($env:SIGNING_KEY_BASE64.Trim()))
             Set-Content -LiteralPath $passPath -Value $env:SIGNING_PASSWORD -NoNewline
-            $alias = $env:SIGNING_ALIAS
-            Write-Host "Using repository signing secrets."
+            $alias = $env:SIGNING_ALIAS.Trim()
+            Write-Host "Using permanent repository signing secrets (alias=$alias)."
           } else {
-            $alias = "qomolangma"
+            $alias = "qomolangma_plus"
             $pass = "qomolangma-release"
             Set-Content -LiteralPath $passPath -Value $pass -NoNewline
             keytool -genkeypair -v -keystore $ksPath -alias $alias -keyalg RSA -keysize 2048 -validity 10000 -storepass $pass -keypass $pass -dname "CN=Qomolangma Plus, O=Lovest20018, C=CN"
-            Write-Host "Generated CI signing key (configure SIGNING_KEY_BASE64/SIGNING_ALIAS/SIGNING_PASSWORD secrets for stable upgrades)."
+            Write-Warning "Using temporary CI signing key. Configure SIGNING_KEY_BASE64/SIGNING_ALIAS/SIGNING_PASSWORD secrets for stable upgrades."
           }
 
           .\build.ps1 -SigningKey $ksPath -SigningAlias $alias -SigningPasswordFile $passPath
+
+          $sdk = if ($env:ANDROID_SDK_ROOT) { $env:ANDROID_SDK_ROOT } else { $env:ANDROID_HOME }
+          $btDir = Get-ChildItem "$sdk\build-tools" -Directory | Where-Object { Test-Path "$($_.FullName)\apksigner.bat" } | Sort-Object Name -Descending | Select-Object -First 1
+          if ($btDir) {
+            & "$($btDir.FullName)\apksigner.bat" verify --print-certs "out\Qomolangma.apk"
+          }
 
           $tag = if ($env:GITHUB_REF_TYPE -eq 'tag') {
             $env:GITHUB_REF_NAME
           } elseif ('${{ inputs.tag }}') {
             '${{ inputs.tag }}'
           } else {
-            'v3.2'
+            "v$verName"
           }
+          $lspTag = "$verCode-$verName"
           "RELEASE_TAG=$tag" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "PACKAGE_NAME=$pkgName" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "VERSION_CODE=$verCode" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "VERSION_NAME=$verName" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "LSPOSED_TAG=$lspTag" | Out-File -FilePath $env:GITHUB_ENV -Append
 
           New-Item -ItemType Directory -Force -Path "release" | Out-Null
           $apkName = "Qomolangma-Plus-$tag.apk"
@@ -101,7 +119,7 @@ jobs:
           - 模块独立名称 **珠穆朗玛 Plus（Qomolangma Plus）**、独立包名 `io.github.lovest20018.qomolangma` 及雪峰声波自适应 Logo
           - 完整适配喜马拉雅 **10.0.0.3（10835）** 及后续版本（统一拦截 26+ 频控弹窗与 RN 商业化弹窗、修复底栏隐藏卡顿问题）
 
-          > 安装说明：本版本更换了独立包名 `io.github.lovest20018.qomolangma`。安装前建议先停用或卸载原包名 `com.daxiaamu.xposed.qomolangma` 以避免重复 Hook；安装后在 LSPosed 中启用「珠穆朗玛 Plus」并勾选「喜马拉雅」，彻底强退重开喜马拉雅生效。
+          > 安装说明：本版本使用独立包名 `io.github.lovest20018.qomolangma`。首次安装前建议先停用或卸载原包名 `com.daxiaamu.xposed.qomolangma` 以避免重复 Hook；安装后在 LSPosed 中启用「珠穆朗玛 Plus」并勾选「喜马拉雅」，彻底强退重开喜马拉雅生效。
           '@.Replace('__TAG__', $tag)
           $notesFile = ".build\release-notes.md"
           Set-Content -LiteralPath $notesFile -Value $notes -Encoding UTF8
@@ -118,3 +136,62 @@ jobs:
           } else {
             gh release create $tag "release\Qomolangma-Plus-$tag.apk" "release\mapping-$tag.txt" "release\SHA256SUMS.txt" --title "Qomolangma Plus $tag" --notes-file $notesFile
           }
+
+      - name: Sync release to Xposed-Modules-Repo
+        if: ${{ secrets.LSPOSED_REPO_TOKEN != '' }}
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.LSPOSED_REPO_TOKEN }}
+        run: |
+          $tag = $env:RELEASE_TAG
+          $lspTag = $env:LSPOSED_TAG
+          $lspRepo = "Xposed-Modules-Repo/$($env:PACKAGE_NAME)"
+          $apkPath = "release\Qomolangma-Plus-$tag.apk"
+          $notesFile = ".build\release-notes.md"
+
+          $prevEap = $ErrorActionPreference
+          $ErrorActionPreference = 'Continue'
+          gh repo view $lspRepo *> $null
+          $repoExists = ($LASTEXITCODE -eq 0)
+          $ErrorActionPreference = $prevEap
+
+          if (-not $repoExists) {
+            Write-Warning "Repository $lspRepo is not accessible yet (submit at https://modules.lsposed.org/submission and accept the invitation first)."
+            exit 0
+          }
+
+          # Sync README.md with absolute URLs for logo and license notice
+          $readme = Get-Content -LiteralPath "README.md" -Raw -Encoding UTF8
+          $readme = $readme.Replace('src="assets/logo.png"', 'src="https://raw.githubusercontent.com/Lovest20018/ximalaya/main/assets/logo.png"')
+          $readme = $readme.Replace('(LICENSES/NOTICE.md)', '(https://github.com/Lovest20018/ximalaya/blob/main/LICENSES/NOTICE.md)')
+          $readmeB64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($readme))
+
+          $prevEap = $ErrorActionPreference
+          $ErrorActionPreference = 'Continue'
+          $currentSha = (gh api "repos/$lspRepo/contents/README.md" --jq ".sha" 2>$null)
+          $ErrorActionPreference = $prevEap
+
+          $payload = @{
+            message = "Sync README for $tag"
+            content = $readmeB64
+          }
+          if ($currentSha) {
+            $payload.sha = $currentSha.Trim()
+          }
+          $payloadJson = $payload | ConvertTo-Json -Compress
+          $payloadJson | gh api -X PUT "repos/$lspRepo/contents/README.md" --input - *> $null
+
+          # Create or update release in Xposed-Modules-Repo using [versionCode]-[versionName] tag
+          $prevEap = $ErrorActionPreference
+          $ErrorActionPreference = 'Continue'
+          gh release view $lspTag --repo $lspRepo *> $null
+          $relExists = ($LASTEXITCODE -eq 0)
+          $ErrorActionPreference = $prevEap
+
+          if ($relExists) {
+            gh release upload $lspTag $apkPath --repo $lspRepo --clobber
+            gh release edit $lspTag --repo $lspRepo --title "Qomolangma Plus $tag" --notes-file $notesFile
+          } else {
+            gh release create $lspTag $apkPath --repo $lspRepo --title "Qomolangma Plus $tag" --notes-file $notesFile
+          }
+          Write-Host "Synced release $lspTag to https://github.com/$lspRepo"
