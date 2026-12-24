@@ -215,7 +215,7 @@ jobs:
           if ($relExists) {
             gh release upload $lspTag $apkPath --repo $lspRepo --clobber
             if ($LASTEXITCODE -ne 0) { throw "gh release upload failed with exit code $LASTEXITCODE" }
-            gh release edit $lspTag --repo $lspRepo --title $lspTitle --notes-file $notesFile
+            gh release edit $lspTag --repo $lspRepo --tag $lspTag --target main --draft=false --title $lspTitle --notes-file $notesFile
             if ($LASTEXITCODE -ne 0) { throw "gh release edit failed with exit code $LASTEXITCODE" }
           } else {
             gh release create $lspTag $apkPath --repo $lspRepo --target main --title $lspTitle --notes-file $notesFile
