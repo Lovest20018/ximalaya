@@ -109,13 +109,13 @@ public final class SettingsActivity extends Activity implements ModuleSettings.O
         content.addView(heading);
 
         TextView author = new TextView(this);
-        author.setText("作者  大侠阿木");
+        author.setText("维护  Lovest20018（基于 大侠阿木 / Qomolangma）");
         author.setTextAppearance(android.R.style.TextAppearance_Material_Body1);
         author.setPadding(0, dp(12), 0, 0);
         content.addView(author);
 
-        addLink(content, "源码地址", "https://github.com/daxiaamu/Qomolangma");
-        addLink(content, "作者主页", "https://daxiaamu.com");
+        addLink(content, "项目地址", "https://github.com/Lovest20018/ximalaya");
+        addLink(content, "原作者项目", "https://github.com/daxiaamu/Qomolangma");
     }
 
     private void addLink(LinearLayout content, String label, String address) {

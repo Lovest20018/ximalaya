@@ -5,9 +5,9 @@ import android.app.Application;
 import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.content.pm.PackageInfo;
 import android.content.pm.ProviderInfo;
-import android.content.SharedPreferences;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
@@ -19,6 +19,7 @@ import android.view.View;
 import android.view.ViewGroup;
 import android.view.ViewTreeObserver;
 import android.widget.LinearLayout;
+import android.widget.RadioButton;
 
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
@@ -50,7 +51,7 @@ public final class PopupControl extends XposedModule {
     private static final String PRIVACY = "host.activity.PrivacyHintActivity";
     private static final String HOST_APPLICATION = "host.MainApplication";
     private static final String TAG = "XmPopupControl";
-    private static final long BUILD = 10819L;
+    private static final long BUILD = 10835L;
     private static final String LISTEN_TASK_MESSAGES = "host.manager.freeListen.f";
     private static final Set<String> AD_APK_DOWNLOAD_SERVICES = Collections.unmodifiableSet(
             new HashSet<>(Arrays.asList(
@@ -67,9 +68,18 @@ public final class PopupControl extends XposedModule {
                     "com.bytedance.sdk.openadsdk.TTFileProvider",
                     "com.bytedance.pangle.FileProvider",
                     APP + "adsdk.external.DownloadFileProvider")));
+    // Functional paywall / sound-quality / sleep-aid dialogs allowed through CommercialDialogProvider.
+    private static final Set<String> ALLOWED_COMMERCIAL_POPUP_IDS = Collections.unmodifiableSet(
+            new HashSet<>(Arrays.asList(
+                    "10502011", "10502012", // VipPayCheckPointDialog
+                    "10507001", "10507002", // SVipPayCheckPointDialog
+                    "10505001", "10505002", // FreeTransferToPaidDialog
+                    "10506001",             // SleepAidNotifyDialog
+                    "10503003", "10503004", "10503005", // VipSoundEffectAndQualityNotifyDialog
+                    "10506002"              // VipDolbySoundQualityNotifyDialog
+            )));
 
     private final Set<String> loggedStartupSkips = ConcurrentHashMap.newKeySet();
-
     private final Set<View> adjustedTabs = Collections.newSetFromMap(new WeakHashMap<>());
     private String processName;
     private boolean installed;
@@ -94,15 +104,19 @@ public final class PopupControl extends XposedModule {
                 if (!installed && PACKAGE.equals(context.getPackageName())) {
                     PackageInfo target = context.getPackageManager().getPackageInfo(PACKAGE, 0);
                     installed = true;
-                    if (target.getLongVersionCode() == BUILD) {
-                        ClassLoader loader = context.getClassLoader();
-                        if (mainProcess) {
-                            installHooks(loader);
+                    ClassLoader loader = context.getClassLoader();
+                    long versionCode = target.getLongVersionCode();
+                    if (mainProcess) {
+                        installCommonMainHooks(loader);
+                        if (versionCode == BUILD) {
+                            installVerifiedBuildHooks(loader);
                         } else {
-                            skipPlayerAdBootstrap(loader);
+                            installDynamicMainHooks(context, target);
                         }
-                    } else if (mainProcess) {
-                        installCompatibilityHooks(context, target);
+                    } else if (versionCode == BUILD) {
+                        skipPlayerAdBootstrap(loader);
+                    } else {
+                        installDynamicPlayerHooks(context, target);
                     }
                 }
                 return result;
@@ -112,59 +126,50 @@ public final class PopupControl extends XposedModule {
         }
     }
 
-    private void installCompatibilityHooks(Context context, PackageInfo target) {
-        try {
-            Map<CompatibilityHooks.Rule, Method> methods = CompatibilityHooks.resolve(context,
-                    target, getModuleApplicationInfo());
-            for (Map.Entry<CompatibilityHooks.Rule, Method> entry : methods.entrySet()) {
-                CompatibilityHooks.Rule rule = entry.getKey();
-                Method matched = entry.getValue();
-                boolean splash = rule == CompatibilityHooks.Rule.COLD_SPLASH
-                        || rule == CompatibilityHooks.Rule.FOREGROUND_SPLASH;
-                Object value = splash ? true : null;
-                Hooker handler = rule == CompatibilityHooks.Rule.LISTEN_REWARD_PAYLOAD
-                        ? RewardReminderMessage.FILTER_PAYLOAD : chain -> value;
-                hook(matched).setExceptionMode(ExceptionMode.PROTECTIVE).intercept(handler);
-                if (splash) {
-                    String lifecycle = rule == CompatibilityHooks.Rule.COLD_SPLASH
-                            ? "onCreate" : "onActivityResumed";
-                    Class<?> argument = rule == CompatibilityHooks.Rule.COLD_SPLASH
-                            ? Bundle.class : Activity.class;
-                    prepareCaller(context.getClassLoader(),
-                            matched.getDeclaringClass().getName().substring(APP.length()),
-                            lifecycle, argument);
-                }
-                Log.i(TAG, "DexKit matched " + rule + " in " + matched.getDeclaringClass().getName());
-            }
-            Log.i(TAG, "DexKit compatibility for build " + target.getLongVersionCode()
-                    + ": " + methods.size() + " hooks");
-        } catch (ReflectiveOperationException | RuntimeException | LinkageError ex) {
-            Log.w(TAG, "Could not resolve compatibility hooks", ex);
-        }
+    /**
+     * Plain-symbol and framework hooks that do not depend on obfuscated short names.
+     * Installed on 10.0.0.3 and all subsequent versions without a version gate.
+     */
+    private void installCommonMainHooks(ClassLoader loader) {
+        skipStartupAdProviders(loader);
+        blockAdApkDownloadServices();
+        skipPlainAdvertisingPreloads(loader);
+        configureBottomTabs(loader);
+        installPlainMainPopups(loader);
+        installPlainLottieFilter(loader);
     }
 
-    private void installHooks(ClassLoader loader) {
-        skipStartupAdBootstrap(loader);
-        skipStartupAdProviders(loader);
+    /**
+     * Fast-path hooks verified directly against Ximalaya 10.0.0.3 (build 10835).
+     */
+    private void installVerifiedBuildHooks(ClassLoader loader) {
+        skipStartupAdBootstrap(loader, methodOrNull(loader, "host.manager.ad.y", "c", Context.class));
         removeStartupWaits(loader);
-        disableRecommendationPush(loader);
-        skipAdvertisingPreloads(loader);
-        blockAdApkDownloadServices();
+        disableRecommendationPush(loader,
+                methodOrNull(loader, "opensdk.util.w", "b", Context.class));
+        skipObfuscatedAdvertisingPreloads(loader);
         replace(loader, "host.manager.downloadapk.DownloadServiceManage", "b", null,
                 "Ad APK downloader startup", Context.class);
-        installConsentHook(loader);
+        installConsentHook(loader,
+                methodOrNull(loader, "host.fragment.other.PrivacyPolicyDialogFragment", "a"),
+                methodOrNull(loader, "host.manager.a.e", "c",
+                        APP + "host.activity.base.BaseFragmentActivity2", APP + "framework.a.a"),
+                methodOrNull(loader, "host.manager.a.e", "e",
+                        APP + "host.activity.base.BaseFragmentActivity2", APP + "framework.a.a"));
         disableHomeRewardEntry(loader);
-        removeHomeCampaignTabs(loader);
+        removeHomeCampaignTabs(loader, methodOrNull(loader, HOME, "a", List.class));
+        prepareCaller(loader, HOME, "a", APP + HOME, List.class);
+        prepareCaller(loader, HOME + "$a", "a", Void.class);
+        prepareCaller(loader, HOME, "g");
+        prepareCaller(loader, HOME, "D");
         disableHomeFeedPromotions(loader);
         showCachedHomeBeforeRefresh(loader);
         disablePlaybackPromotions(loader);
         disableListenPointsReminders(loader);
         disableListenRewardBanners(loader);
-        installMineHooksOnEntry(loader);
-        configureBottomTabs(loader);
+        installMineHooksOnEntry(loader, () -> disableMinePromotionsVerified(loader));
 
         replace(loader, PRIVACY, "g", false, "Initial sign-in suggestion");
-        replace(loader, MAIN, "canSkipSplashAd", true, "Cold-start splash");
         replace(loader, "host.manager.ad.bv", "b", true, "Foreground splash", Activity.class);
         replace(loader, "host.manager.ad.bv", "d", null, "foreground splash rules refresh");
         replace(loader, "host.manager.ad.videoad.l", "b", null, "reward video settings prefetch");
@@ -172,22 +177,190 @@ public final class PopupControl extends XposedModule {
         replace(loader, "main.fragment.find.a", "a", null, "Free-listen welfare envelope",
                 APP + "host.fragment.BaseFragment2");
 
-        replace(loader, "host.manager.cf", "a", null, "New-user offer", Context.class);
-        replace(loader, "host.manager.cf", "a", null, "New-user offer configuration",
+        replace(loader, "host.manager.cg", "a", null, "New-user offer", Context.class);
+        replace(loader, "host.manager.cg", "a", null, "New-user offer configuration",
                 APP + "host.model.setting.InterestCardSwitchInfo$PopInfo");
         replace(loader, "main.fragment.find.dialog.a", "a", null, "Home SVIP offer",
                 APP + "main.fragment.find.child.staggered.RecommendFragmentStaggered");
+
+        hookCommercialDialogDispatcher(methodOrNull(loader, "host.commercial.c$a", "a",
+                String.class, APP + "host.commercial.b", APP + "host.fragment.BaseFragment2",
+                String.class, String.class));
+
+        replace(loader, "host.manager.appcomment.a", "d", null, "App-rating prompt");
+        replace(loader, "main.mine.c.f", "a", null, "Favorites-tab rename tip",
+                View.class, Activity.class);
+
+        prepareCaller(loader, PRIVACY, "startMainActivity");
+        prepareCaller(loader, "host.manager.a.e", "a",
+                APP + "host.activity.base.BaseFragmentActivity2", APP + "framework.a.a");
+        Log.i(TAG, "Installed full hooks for verified build " + BUILD);
+    }
+
+    /**
+     * DexKit-backed hooks for future Ximalaya versions beyond build 10835.
+     */
+    private void installDynamicMainHooks(Context context, PackageInfo target) {
+        ClassLoader loader = context.getClassLoader();
+        try {
+            Map<CompatibilityHooks.Rule, Method> resolved = CompatibilityHooks.resolveMain(
+                    context, target, getModuleApplicationInfo());
+
+            hookResolvedReplace(resolved, CompatibilityHooks.Rule.FOREGROUND_SPLASH, true,
+                    "Foreground splash");
+            Method fgSplash = resolved.get(CompatibilityHooks.Rule.FOREGROUND_SPLASH);
+            if (fgSplash != null) {
+                prepareCaller(loader, fgSplash.getDeclaringClass().getName().substring(APP.length()),
+                        "onActivityResumed", Activity.class);
+            }
+            hookResolvedReplace(resolved, CompatibilityHooks.Rule.FOREGROUND_SPLASH_RULES, null,
+                    "foreground splash rules refresh");
+            hookCommercialDialogDispatcher(resolved.get(CompatibilityHooks.Rule.COMMERCIAL_DIALOG_SHOW));
+            hookResolvedReplace(resolved, CompatibilityHooks.Rule.PRIVACY_LOGIN_SUGGESTION, false,
+                    "Initial sign-in suggestion");
+            prepareCaller(loader, PRIVACY, "startMainActivity");
+
+            hookResolvedReplace(resolved, CompatibilityHooks.Rule.NEW_USER_OFFER, null,
+                    "New-user offer");
+            hookResolvedReplace(resolved, CompatibilityHooks.Rule.NEW_USER_OFFER_CONFIG, null,
+                    "New-user offer configuration");
+            hookResolvedReplace(resolved, CompatibilityHooks.Rule.FREE_LISTEN_ENVELOPE, null,
+                    "Free-listen welfare envelope");
+            hookResolvedReplace(resolved, CompatibilityHooks.Rule.HOME_SVIP_OFFER, null,
+                    "Home SVIP offer");
+            hookResolvedReplace(resolved, CompatibilityHooks.Rule.RATING, null,
+                    "App-rating prompt");
+            hookResolvedReplace(resolved, CompatibilityHooks.Rule.FAVORITES_RENAME_TIP, null,
+                    "Favorites-tab rename tip");
+
+            hookResolvedReplace(resolved, CompatibilityHooks.Rule.LISTEN_POINTS, null,
+                    "listen points message processing");
+            hookResolvedReplace(resolved, CompatibilityHooks.Rule.LISTEN_POINTS_FLAG, false,
+                    "stored listen points reminder flag");
+            Method rewardPayload = resolved.get(CompatibilityHooks.Rule.LISTEN_REWARD_PAYLOAD);
+            if (rewardPayload != null) {
+                hook(rewardPayload).setExceptionMode(ExceptionMode.PROTECTIVE)
+                        .intercept(RewardReminderMessage.FILTER_PAYLOAD);
+            }
+
+            hookResolvedReplace(resolved, CompatibilityHooks.Rule.TME_AD_BOOTSTRAP, null,
+                    "automatic TME ad bootstrap");
+            hookResolvedReplace(resolved, CompatibilityHooks.Rule.TME_SPLASH_PRELOAD, null,
+                    "TME splash ad preload");
+            hookResolvedReplace(resolved, CompatibilityHooks.Rule.REWARD_VIDEO_PREFETCH_TME, null,
+                    "TME reward video prefetch");
+            hookResolvedReplace(resolved, CompatibilityHooks.Rule.REWARD_VIDEO_PREFETCH_FREE, null,
+                    "free-listen reward video prefetch");
+            hookResolvedReplace(resolved, CompatibilityHooks.Rule.REWARD_VIDEO_SETTINGS, null,
+                    "reward video settings prefetch");
+            hookResolvedReplace(resolved, CompatibilityHooks.Rule.STARTUP_AD_REPORT, null,
+                    "startup ad reporting configuration");
+            hookResolvedReplace(resolved, CompatibilityHooks.Rule.AD_APK_DOWNLOADER, null,
+                    "Ad APK downloader startup");
+            hookResolvedReplace(resolved, CompatibilityHooks.Rule.SPLASH_AD_TELEMETRY, null,
+                    "launcher splash ad telemetry");
+            hookResolvedReplace(resolved, CompatibilityHooks.Rule.HOME_SIGN_REWARD_ANIM, null,
+                    "home sign-in reward animation");
+            hookResolvedReplace(resolved, CompatibilityHooks.Rule.HOME_REWARD_RESUME, null,
+                    "home reward resume and exposure tracking");
+            hookResolvedReplace(resolved, CompatibilityHooks.Rule.PLAY_V5_CASH_REWARD,
+                    Collections.emptyList(), "V5 playback cash reward registration");
+
+            Method adAgg = resolved.get(CompatibilityHooks.Rule.STARTUP_AD_AGGREGATION);
+            if (adAgg != null) {
+                skipStartupAdBootstrap(loader, adAgg);
+            }
+
+            Method tabSetter = resolved.get(CompatibilityHooks.Rule.HOME_CAMPAIGN_TABS);
+            if (tabSetter != null) {
+                removeHomeCampaignTabs(loader, tabSetter);
+            }
+
+            Method feedFilter = resolved.get(CompatibilityHooks.Rule.HOME_FEED_FILTER);
+            if (feedFilter != null) {
+                installHomeFeedFilter(loader, feedFilter);
+            }
+
+            Method interactiveBox = resolved.get(CompatibilityHooks.Rule.PLAY_INTERACTIVE_BOX);
+            if (interactiveBox != null) {
+                installInteractiveBoxFilter(interactiveBox);
+            }
+
+            Method pushPrefs = resolved.get(CompatibilityHooks.Rule.PUSH_PREFS_GET);
+            if (pushPrefs != null) {
+                disableRecommendationPush(loader, pushPrefs);
+            }
+
+            Method consentAgree = resolved.get(CompatibilityHooks.Rule.CONSENT_AGREE);
+            Method consentDialog = resolved.get(CompatibilityHooks.Rule.CONSENT_SHOW_DIALOG);
+            if (consentAgree != null && consentDialog != null) {
+                Method consentProceed = findConsentProceedMethod(consentDialog);
+                if (consentProceed != null) {
+                    installConsentHook(loader, consentAgree, consentDialog, consentProceed);
+                }
+            }
+
+            installMineHooksOnEntry(loader, () -> {
+                hookResolvedReplace(resolved, CompatibilityHooks.Rule.MINE_SATISFACTION_SURVEY, null,
+                        "My Page satisfaction survey");
+                hookResolvedReplace(resolved, CompatibilityHooks.Rule.MINE_NATIVE_AD, null,
+                        "My Page native ad request");
+                hookResolvedReplace(resolved, CompatibilityHooks.Rule.MINE_FREE_LISTEN_REQ, null,
+                        "My Page free-listening campaign request");
+                hookResolvedReplace(resolved, CompatibilityHooks.Rule.MINE_FREE_LISTEN_DELIVERY, null,
+                        "My Page free-listening campaign delivery");
+                hookResolvedReplace(resolved, CompatibilityHooks.Rule.MINE_WELFARE_DELIVERY, null,
+                        "My Page welfare campaign delivery");
+                installPlainMineModelFilters(loader);
+            });
+
+            Log.i(TAG, "DexKit dynamic hooks for build " + target.getLongVersionCode()
+                    + ": " + resolved.size() + " resolved");
+        } catch (ReflectiveOperationException | RuntimeException | LinkageError ex) {
+            Log.w(TAG, "Could not resolve dynamic hooks for build "
+                    + target.getLongVersionCode(), ex);
+            installMineHooksOnEntry(loader, () -> installPlainMineModelFilters(loader));
+        }
+    }
+
+    private void installDynamicPlayerHooks(Context context, PackageInfo target) {
+        try {
+            Map<CompatibilityHooks.Rule, Method> resolved = CompatibilityHooks.resolvePlayer(
+                    context, target, getModuleApplicationInfo());
+            hookResolvedReplace(resolved, CompatibilityHooks.Rule.PLAYER_AD_BOOTSTRAP, null,
+                    "player-process ad installation tracking startup");
+            Log.i(TAG, "DexKit player hooks for build " + target.getLongVersionCode()
+                    + ": " + resolved.size() + " resolved");
+        } catch (ReflectiveOperationException | RuntimeException | LinkageError ex) {
+            Log.w(TAG, "Could not resolve player hooks", ex);
+        }
+    }
+
+    private void hookResolvedReplace(Map<CompatibilityHooks.Rule, Method> resolved,
+            CompatibilityHooks.Rule rule, Object value, String action) {
+        Method target = resolved.get(rule);
+        if (target == null) {
+            return;
+        }
+        try {
+            hook(target).setExceptionMode(ExceptionMode.PROTECTIVE).intercept(chain -> {
+                Log.i(TAG, "Skipped " + action);
+                return value;
+            });
+        } catch (RuntimeException | LinkageError ex) {
+            Log.e(TAG, "Could not hook resolved " + rule, ex);
+        }
+    }
+
+    private void installPlainMainPopups(ClassLoader loader) {
+        replace(loader, MAIN, "canSkipSplashAd", true, "Cold-start splash");
+        prepareCaller(loader, MAIN, "onCreate", Bundle.class);
 
         replace(loader, "host.push.NotificationPermissionOpenManager", "a", null,
                 "In-app notification permission suggestion", APP + MAIN);
         replace(loader, "host.push.NotificationPermissionOpenManager", "b", null,
                 "Home notification permission suggestion", APP + MAIN);
 
-        int[] vipPromotionTemplates = {10501201, 10502003, 10502004, 10503001, 10508001};
-        for (int template : vipPromotionTemplates) {
-            replace(loader, "main.dialog.commercial.CommercialFrequencyControlDialog_" + template,
-                    "canShow", false, "Automatic VIP offer " + template);
-        }
         hookTarget(loader, MAIN, "gotoInterestCardByNative", chain -> {
             Log.i(TAG, "Skipped initial personalization questionnaire");
             Object activity = chain.getThisObject();
@@ -196,15 +369,12 @@ public final class PopupControl extends XposedModule {
             return null;
         }, APP + "host.model.setting.InterestCardSwitchInfo");
 
-        replace(loader, "host.manager.appcomment.a", "d", null, "App-rating prompt");
-        replace(loader, "main.mine.c.f", "a", null, "Favorites-tab rename tip",
-                View.class, Activity.class);
-
         hookTarget(loader, MAIN, "showSubscribeGuideDialog", chain -> {
             Log.i(TAG, "Skipped automatic subscription suggestion");
             method(loader, MAIN, "showOtherDialogs").invoke(chain.getThisObject());
             return null;
         });
+
         String recall = "host.model.newuser.RecallUserManager";
         String callbackType = APP + recall + "$OnCheckCallBack";
         hookTarget(loader, recall, "checkNeedShowRecallDlg", chain -> {
@@ -217,25 +387,85 @@ public final class PopupControl extends XposedModule {
             return null;
         }, callbackType);
 
-        prepareCaller(loader, MAIN, "onCreate", Bundle.class);
-        prepareCaller(loader, PRIVACY, "startMainActivity");
-        prepareCaller(loader, "host.manager.a.e", "a",
-                APP + "host.activity.base.BaseFragmentActivity2", APP + "framework.a.a");
-        Log.i(TAG, "Installed for app build " + BUILD);
+        replace(loader, "host.manager.application.ApplicationManager", "precisEyeInit", null,
+                "PrecisEye ad collection startup");
     }
 
-    private void disableRecommendationPush(ClassLoader loader) {
+    private void hookCommercialDialogDispatcher(Method showDialog) {
+        if (showDialog == null) {
+            return;
+        }
+        try {
+            hook(showDialog).setExceptionMode(ExceptionMode.PROTECTIVE).intercept(chain -> {
+                Object dialogData = chain.getArg(1);
+                String popupId = extractCommercialPopupId(dialogData);
+                if (popupId != null && ALLOWED_COMMERCIAL_POPUP_IDS.contains(popupId)) {
+                    return chain.proceed();
+                }
+                Log.i(TAG, "Skipped commercial popup " + (popupId == null ? "unknown" : popupId));
+                return false;
+            });
+        } catch (RuntimeException | LinkageError ex) {
+            Log.e(TAG, "Could not hook CommercialDialogProvider.showDialog", ex);
+        }
+    }
+
+    private static String extractCommercialPopupId(Object dialogData) {
+        if (dialogData == null) {
+            return null;
+        }
+        try {
+            Method getter = dialogData.getClass().getMethod("c");
+            if (getter.getReturnType() == String.class) {
+                Object value = getter.invoke(dialogData);
+                if (value instanceof String && isNumericId((String) value)) {
+                    return (String) value;
+                }
+            }
+        } catch (ReflectiveOperationException | RuntimeException ignored) {
+            // Fall back to data-class toString() parsing for future builds.
+        }
+        String text = dialogData.toString();
+        String marker = "popupId=";
+        int start = text.indexOf(marker);
+        if (start < 0) {
+            return null;
+        }
+        start += marker.length();
+        int end = text.indexOf(',', start);
+        if (end < 0) {
+            end = text.indexOf(')', start);
+        }
+        return end > start ? text.substring(start, end).trim() : null;
+    }
+
+    private static boolean isNumericId(String value) {
+        if (value == null || value.isEmpty()) {
+            return false;
+        }
+        for (int i = 0; i < value.length(); i++) {
+            char c = value.charAt(i);
+            if (c < '0' || c > '9') {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private void disableRecommendationPush(ClassLoader loader, Method getPreferences) {
+        if (getPreferences == null) {
+            return;
+        }
         String settings = "main.fragment.myspace.other.setting.PushSettingFragment";
         String model = "host.model.setting.PushSettingModel";
         String callback = APP + "opensdk.datatrasfer.d";
-        String preferences = "opensdk.util.v";
         String pending = "need_sync_push_setting";
         String recommend = "exclusivePush";
         String hotNews = "pushHotNews";
         try {
-            Method getPreferences = method(loader, preferences, "b", Context.class);
-            Method read = method(loader, preferences, "c", String.class, boolean.class);
-            Method write = method(loader, "opensdk.util.b", "a", String.class, boolean.class);
+            Class<?> prefsClass = getPreferences.getReturnType();
+            Method read = prefsClass.getMethod("c", String.class, boolean.class);
+            Method write = prefsClass.getMethod("a", String.class, boolean.class);
             Method fetchSettings = method(loader, settings, "a", boolean.class, callback);
             Method cacheSettings = method(loader, settings, "b", APP + model);
             Method syncSettings = method(loader, settings, "a", Context.class);
@@ -265,7 +495,6 @@ public final class PopupControl extends XposedModule {
                     write.invoke(prefs, recommend, false);
                     write.invoke(prefs, hotNews, false);
                 } else if (requested.compareAndSet(false, true)) {
-                    // Load the current server settings before using the app's full-settings update.
                     Object listener = Proxy.newProxyInstance(loader, new Class<?>[] {callbackType},
                             (proxy, called, args) -> {
                                 if (called.getDeclaringClass() == Object.class) {
@@ -279,7 +508,8 @@ public final class PopupControl extends XposedModule {
                                     Log.w(TAG, "Could not read current push notification settings");
                                     return null;
                                 }
-                                if (!"onSuccess".equals(called.getName()) || args == null || args[0] == null) {
+                                if (!"onSuccess".equals(called.getName()) || args == null
+                                        || args[0] == null) {
                                     return null;
                                 }
                                 try {
@@ -339,7 +569,7 @@ public final class PopupControl extends XposedModule {
     }
 
     private void removeStartupWaits(ClassLoader loader) {
-        String playBarInit = APP + "host.activity.-$$Lambda$MainActivity$EZ6DUM5FC5WGjDfL84HXMXJaa-M";
+        String playBarInit = APP + "host.activity.-$$Lambda$MainActivity$dok52FE26xFNLR7JxXWXS-pIIMY";
         hookTarget(loader, "host.manager.p.a", "a", chain -> {
             Runnable task = (Runnable) chain.getArg(0);
             long delayMillis = (Long) chain.getArg(1);
@@ -361,7 +591,7 @@ public final class PopupControl extends XposedModule {
         }, Activity.class);
     }
 
-    private void skipAdvertisingPreloads(ClassLoader loader) {
+    private void skipPlainAdvertisingPreloads(ClassLoader loader) {
         String sdkInit = "adsdk.bridge.util.sdkinit.";
         hookTarget(loader, sdkInit + "BaseSDKInitHelper", "preloadSDKAsync", chain -> {
             String helper = chain.getThisObject().getClass().getSimpleName();
@@ -371,32 +601,39 @@ public final class PopupControl extends XposedModule {
             return null;
         }, Context.class, APP + "adsdk.external.mediation.IInitParams");
         replace(loader, sdkInit + "TMESDKInitHelper", "preInitSDK", null,
-                "legacy TME ad SDK prewarm", Context.class, APP + "adsdk.external.mediation.ITMEInitParams");
+                "legacy TME ad SDK prewarm", Context.class,
+                APP + "adsdk.external.mediation.ITMEInitParams");
         replace(loader, "adsdk.AdSDK", "preLoadAsyncConfig", null,
                 "splash ad configuration prefetch", Activity.class);
         replace(loader, "adsdk.AdSDK", "preloadSplashAd", null,
                 "splash ad prefetch", Activity.class, APP + "adsdk.external.XmSplashAdParams");
-        replace(loader, "host.manager.ad.videoad.q", "a", null,
-                "TME reward video prefetch", String.class, String.class);
-        replace(loader, "host.manager.ad.videoad.r", "a", null,
-                "free-listen reward video prefetch", String.class, String.class);
         replace(loader, "adsdk.download.manager.XmAdApkPageInfoManager", "checkIsInstall", null,
                 "ad APK installation scan");
         replace(loader, "adsdk.download.install.XmAdOtherInstallManager", "initOpenAPPInstallList",
                 null, "ad APK installation tracking preload");
         replace(loader, "host.manager.rn.WelfareHomePreloadManager", "a", null,
                 "automatic welfare page preload");
+        skipReactAdPrewarm(loader);
+        skipFeedAdPreload(loader);
+    }
+
+    private void skipObfuscatedAdvertisingPreloads(ClassLoader loader) {
+        replace(loader, "host.manager.ad.videoad.q", "a", null,
+                "TME reward video prefetch", String.class, String.class);
+        replace(loader, "host.manager.ad.videoad.r", "a", null,
+                "free-listen reward video prefetch", String.class, String.class);
         replace(loader, "host.manager.ad.bw", "a", null,
                 "automatic TME ad bootstrap and audience listener", Context.class);
         replace(loader, "host.manager.ad.bw", "a", null, "TME splash ad preload",
                 Context.class, boolean.class, String.class);
         replace(loader, "host.fragment.ad.e", "a", null, "launcher splash ad telemetry",
                 Activity.class, Intent.class, String.class);
-        skipReactAdPrewarm(loader);
-        skipFeedAdPreload(loader);
     }
 
-    private void skipStartupAdBootstrap(ClassLoader loader) {
+    private void skipStartupAdBootstrap(ClassLoader loader, Method adAggregationInit) {
+        if (adAggregationInit == null) {
+            return;
+        }
         String manager = "host.manager.application.ApplicationManager";
         String feedAds = "main.fragment.find.child.a.";
         String recommendation = "main.fragment.find.child.staggered.RecommendFragmentStaggered";
@@ -409,40 +646,54 @@ public final class PopupControl extends XposedModule {
                 buildingRecommendation.remove();
             }
         }, Bundle.class);
-        // The same SDK entry point also serves explicitly requested reward videos.
-        hookTarget(loader, "host.manager.ad.y", "c", chain -> {
-            if (Boolean.TRUE.equals(buildingRecommendation.get())) {
-                if (loggedStartupSkips.add("recommendation-ad-bootstrap")) {
-                    Log.i(TAG, "Skipped ad SDK initialization during recommendation setup");
-                }
-                return null;
-            }
-            for (StackTraceElement frame : Thread.currentThread().getStackTrace()) {
-                String caller = frame.getClassName();
-                if ((APP + manager).equals(caller)
-                        || (APP + "host.fragment.ad.d").equals(caller)
-                        || (APP + "host.fragment.ad.SplashAdFragmentNew").equals(caller)) {
-                    if (loggedStartupSkips.add("ad-aggregation:" + caller)) {
-                        Log.i(TAG, "Skipped automatic ad aggregation initialization from " + caller);
+        try {
+            hook(adAggregationInit).setExceptionMode(ExceptionMode.PROTECTIVE).intercept(chain -> {
+                if (Boolean.TRUE.equals(buildingRecommendation.get())) {
+                    if (loggedStartupSkips.add("recommendation-ad-bootstrap")) {
+                        Log.i(TAG, "Skipped ad SDK initialization during recommendation setup");
                     }
                     return null;
                 }
-            }
-            return chain.proceed();
-        }, Context.class);
+                for (StackTraceElement frame : Thread.currentThread().getStackTrace()) {
+                    String caller = frame.getClassName();
+                    if ((APP + manager).equals(caller)
+                            || (APP + "host.fragment.ad.d").equals(caller)
+                            || (APP + "host.fragment.ad.SplashAdFragmentNew").equals(caller)) {
+                        if (loggedStartupSkips.add("ad-aggregation:" + caller)) {
+                            Log.i(TAG, "Skipped automatic ad aggregation initialization from " + caller);
+                        }
+                        return null;
+                    }
+                }
+                return chain.proceed();
+            });
+        } catch (RuntimeException | LinkageError ex) {
+            Log.e(TAG, "Could not hook ad aggregation initialization", ex);
+        }
         try {
             Class<?> callback = Class.forName(APP + feedAds + "g", false, loader);
-            for (String owner : new String[] {"a", "b", "h"}) {
-                deoptimize(Class.forName(APP + feedAds + owner, false, loader)
-                        .getDeclaredConstructor(callback));
+            for (String owner : new String[] {"a", "b", "c", "d", "h"}) {
+                tryDeoptimizeConstructor(loader, feedAds + owner, callback);
             }
-            deoptimize(Class.forName(APP + feedAds + "k", false, loader)
-                    .getDeclaredConstructor(callback, int.class));
-        } catch (ReflectiveOperationException | RuntimeException | LinkageError ex) {
+            tryDeoptimizeConstructor(loader, feedAds + "k", callback, int.class);
+            try {
+                Class<?> helperH = Class.forName(APP + feedAds + "h", false, loader);
+                tryDeoptimizeConstructor(loader, feedAds + "i", callback, helperH);
+            } catch (ClassNotFoundException | LinkageError ignored) {
+                // Optional on other builds.
+            }
+        } catch (ClassNotFoundException | LinkageError ex) {
             Log.w(TAG, "Could not prepare the recommendation ad constructors", ex);
         }
         prepareCaller(loader, recommendation, "initUi", Bundle.class);
-        replace(loader, manager, "precisEyeInit", null, "PrecisEye ad collection startup");
+    }
+
+    private void tryDeoptimizeConstructor(ClassLoader loader, String owner, Class<?>... params) {
+        try {
+            deoptimize(Class.forName(APP + owner, false, loader).getDeclaredConstructor(params));
+        } catch (ReflectiveOperationException | RuntimeException | LinkageError ignored) {
+            // Optional constructor on other builds.
+        }
     }
 
     private void skipPlayerAdBootstrap(ClassLoader loader) {
@@ -450,6 +701,7 @@ public final class PopupControl extends XposedModule {
                 "player-process ad installation tracking startup", Context.class);
         prepareCaller(loader, HOST_APPLICATION + "$11", "run");
     }
+
     private void skipReactAdPrewarm(ClassLoader loader) {
         String bridge = "com.tencentmusic.ad.integration.react.TMEReactAdManagerModule";
         try {
@@ -571,29 +823,90 @@ public final class PopupControl extends XposedModule {
             if (!hideDrama && !hideVip) {
                 return;
             }
+            Class<?> mainClass = Class.forName(APP + MAIN, false, loader);
+            Field fCategory = fieldOrNull(mainClass, "mRbCategory");
+            Field fQuickListen = fieldOrNull(mainClass, "mRbQuickListen");
+            Field fVip = fieldOrNull(mainClass, "mRbVip");
+            Field fHome = fieldOrNull(mainClass, "mRbHomePage");
+            Field fMine = fieldOrNull(mainClass, "mRbMineAndListen");
+            Field fPlay = fieldOrNull(mainClass, "mRbPlay");
+
             Hooker applyVisibility = chain -> {
                 Object result = chain.proceed();
                 Object activity = chain.getThisObject();
+                View home = getView(activity, fHome);
+                View mine = getView(activity, fMine);
+                View play = getView(activity, fPlay);
                 if (hideDrama) {
-                    hideBottomTab(activity, "mRbCategory", "mRbHomePage");
+                    View category = getView(activity, fCategory);
+                    View quickListen = getView(activity, fQuickListen);
+                    hideBottomTab(category, pickNeighbor(category, play, home, mine));
+                    if (quickListen != null && quickListen != category) {
+                        hideBottomTab(quickListen, pickNeighbor(quickListen, play, home, mine));
+                    }
                 }
                 if (hideVip) {
-                    hideBottomTab(activity, "mRbVip", "mRbMineAndListen");
+                    View vip = getView(activity, fVip);
+                    hideBottomTab(vip, pickNeighbor(vip, play, home, mine));
                 }
                 return result;
             };
             hookTarget(loader, MAIN, "initUi", applyVisibility);
             hookTarget(loader, MAIN, "updateQuickListenTab", applyVisibility);
+            hookTarget(loader, MAIN, "changeNovelOrVipOrCategoryV2TabForce", applyVisibility);
             hookTarget(loader, MAIN, "onResume", applyVisibility);
-        } catch (RuntimeException | LinkageError ex) {
-            Log.e(TAG, "Could not read the bottom-tab settings", ex);
+
+            // Redirect default/saved tab selection away from hidden tabs so startup never stalls
+            // or lands on a hidden RadioButton.
+            hookTarget(loader, MAIN, "setRadioButtonCheckedSafe", chain -> {
+                Object activity = chain.getThisObject();
+                Object targetTab = chain.getArg(0);
+                if (targetTab != null && Boolean.TRUE.equals(chain.getArg(1))) {
+                    View category = getView(activity, fCategory);
+                    View quickListen = getView(activity, fQuickListen);
+                    View vip = getView(activity, fVip);
+                    boolean blocked = (hideDrama && (targetTab == category || targetTab == quickListen))
+                            || (hideVip && targetTab == vip);
+                    if (blocked) {
+                        View home = getView(activity, fHome);
+                        if (home instanceof RadioButton) {
+                            Log.i(TAG, "Redirected hidden default bottom tab selection to Home");
+                            return chain.proceed(new Object[] {home, Boolean.TRUE});
+                        }
+                    }
+                }
+                return chain.proceed();
+            }, RadioButton.class, boolean.class);
+
+            if (hideDrama) {
+                replace(loader, MAIN, "checkToShowQuickListenGuideView", null,
+                        "QuickListen bottom-tab guide overlay");
+                replace(loader, MAIN, "checkQuickListenTabForce", null,
+                        "forced switch to hidden QuickListen/Drama tab", Bundle.class);
+            }
+            if (hideVip) {
+                replace(loader, MAIN, "playVipTabSvipGuideTransitionThenRefresh", null,
+                        "VIP bottom-tab transition guide");
+            }
+        } catch (ReflectiveOperationException | RuntimeException | LinkageError ex) {
+            Log.e(TAG, "Could not configure bottom-tab hooks", ex);
         }
     }
 
-    private void hideBottomTab(Object activity, String hiddenField, String neighborField)
-            throws ReflectiveOperationException {
-        View hidden = viewField(activity, hiddenField);
-        View neighbor = viewField(activity, neighborField);
+    private static View pickNeighbor(View hidden, View play, View home, View mine) {
+        if (hidden == null || !(hidden.getParent() instanceof ViewGroup)) {
+            return home;
+        }
+        ViewGroup group = (ViewGroup) hidden.getParent();
+        int hiddenIdx = group.indexOfChild(hidden);
+        int playIdx = play == null ? -1 : group.indexOfChild(play);
+        if (playIdx >= 0 && hiddenIdx > playIdx) {
+            return mine != null ? mine : home;
+        }
+        return home != null ? home : mine;
+    }
+
+    private void hideBottomTab(View hidden, View neighbor) {
         if (hidden == null || hidden.getVisibility() == View.GONE) {
             return;
         }
@@ -612,6 +925,22 @@ public final class PopupControl extends XposedModule {
             }
         }
         hidden.setVisibility(View.GONE);
+    }
+
+    private void installPlainLottieFilter(ClassLoader loader) {
+        try {
+            Method animation = Class.forName("com.airbnb.lottie.LottieAnimationView", false, loader)
+                    .getDeclaredMethod("setAnimation", String.class);
+            hook(animation).setExceptionMode(ExceptionMode.PROTECTIVE).intercept(chain -> {
+                if ("lottie/host_home_red_packet_lottie.json".equals(chain.getArg(0))) {
+                    Log.i(TAG, "Skipped home red packet animation asset load");
+                    return null;
+                }
+                return chain.proceed();
+            });
+        } catch (ReflectiveOperationException | RuntimeException | LinkageError ex) {
+            Log.e(TAG, "Could not resolve the home red packet animation loader", ex);
+        }
     }
 
     private void disableHomeRewardEntry(ClassLoader loader) {
@@ -633,8 +962,8 @@ public final class PopupControl extends XposedModule {
         });
         replace(loader, owner, "p", null, "Home rewarded-video button setup");
         replace(loader, owner, "onClick", null, "Home rewarded-video click", View.class);
-        replace(loader, HOME, "aP", null, "home sign-in reward configuration");
-        replace(loader, HOME, "aX", null, "home sign-in reward animation");
+        replace(loader, HOME, "bf", null, "home sign-in reward configuration");
+        replace(loader, HOME, "bn", null, "home sign-in reward animation");
         prepareCaller(loader, HOME, "onMyResume");
         try {
             Constructor<?> constructor = Class.forName(APP + owner, false, loader)
@@ -650,22 +979,12 @@ public final class PopupControl extends XposedModule {
         } catch (ReflectiveOperationException | RuntimeException | LinkageError ex) {
             Log.e(TAG, "Could not initialize the home reward entry filter", ex);
         }
-        try {
-            Method animation = Class.forName("com.airbnb.lottie.LottieAnimationView", false, loader)
-                    .getDeclaredMethod("setAnimation", String.class);
-            hook(animation).setExceptionMode(ExceptionMode.PROTECTIVE).intercept(chain -> {
-                if ("lottie/host_home_red_packet_lottie.json".equals(chain.getArg(0))) {
-                    Log.i(TAG, "Skipped home red packet animation asset load");
-                    return null;
-                }
-                return chain.proceed();
-            });
-        } catch (ReflectiveOperationException | RuntimeException | LinkageError ex) {
-            Log.e(TAG, "Could not resolve the home red packet animation loader", ex);
-        }
     }
 
-    private void removeHomeCampaignTabs(ClassLoader loader) {
+    private void removeHomeCampaignTabs(ClassLoader loader, Method tabSetter) {
+        if (tabSetter == null) {
+            return;
+        }
         String model = "host.model.homepage.HomePageTabModel";
         try {
             Method itemType = method(loader, model, "getItemType");
@@ -674,7 +993,7 @@ public final class PopupControl extends XposedModule {
             Method activeCover = method(loader, model, "getActiveCoverPath");
             Method inactiveCover = method(loader, model, "getUnactiveCoverPath");
             Class<?> tabClass = itemType.getDeclaringClass();
-            hookTarget(loader, HOME, "b", chain -> {
+            hook(tabSetter).setExceptionMode(ExceptionMode.PROTECTIVE).intercept(chain -> {
                 List<?> tabs = (List<?>) chain.getArg(0);
                 if (tabs == null || tabs.isEmpty()) {
                     return chain.proceed();
@@ -695,11 +1014,7 @@ public final class PopupControl extends XposedModule {
                 }
                 Log.i(TAG, "Removed " + (tabs.size() - filtered.size()) + " home campaign tab(s)");
                 return chain.proceed(new Object[] {filtered});
-            }, List.class);
-            prepareCaller(loader, HOME, "a", APP + HOME, List.class);
-            prepareCaller(loader, HOME + "$a", "a", Void.class);
-            prepareCaller(loader, HOME, "g");
-            prepareCaller(loader, HOME, "z");
+            });
         } catch (ReflectiveOperationException | RuntimeException | LinkageError ex) {
             Log.e(TAG, "Could not initialize the home campaign tab filter", ex);
         }
@@ -731,12 +1046,9 @@ public final class PopupControl extends XposedModule {
                 "V5 playback cash reward registration", APP + v5 + "c");
         replace(loader, legacy, "W", null, "legacy playback cash reward registration");
 
-        // These methods install only the commercial yellow bar. Playback and purchase
-        // controls are registered separately by both fragments.
         replace(loader, v5 + "PlayV5Fragment", "aW", null, "V5 playback VIP banner registration");
         replace(loader, legacy, "aO", null, "legacy playback VIP banner registration");
 
-        // Exclude the VIP banner business before UVE builds its shared request.
         skipRegistration(loader, "ad.uve.a", "ad.uve.a.b", "main.a.a.b.d",
                 "playback VIP banner business registration");
     }
@@ -754,9 +1066,6 @@ public final class PopupControl extends XposedModule {
 
         replace(loader, LISTEN_TASK_MESSAGES, "a", null, "listen points message processing",
                 APP + "host.xchat.model.message.ImBroadcastMessage", boolean.class);
-
-        // The persisted flag also gates the audio prompt, including in the playback process.
-        // Prevent scheduling it in the main process and ignore any flag from an older launch.
         replace(loader, "host.manager.ak.b", "a", null, "listen points audio prompt scheduling",
                 long.class, String.class);
         replace(loader, LISTEN_TASK_MESSAGES, "d", false, "stored listen points reminder flag");
@@ -768,7 +1077,6 @@ public final class PopupControl extends XposedModule {
         prepareCaller(loader, accountManager, "b",
                 APP + "host.xchat.model.message.ImBroadcastMessage", boolean.class);
 
-        // Some producers enqueue an already-built task without passing the broadcast parser.
         String taskType = APP + "host.manager.notification.PushTask";
         try {
             Class<?> task = Class.forName(taskType, false, loader);
@@ -789,12 +1097,21 @@ public final class PopupControl extends XposedModule {
             Log.e(TAG, "Could not resolve listen reward banner data", ex);
         }
 
-        String interactiveBox = "main.playpage.audioplaypage.components.others.c";
+        installInteractiveBoxFilter(methodOrNull(loader,
+                "main.playpage.audioplaypage.components.others.c", "V"));
+    }
+
+    private void installInteractiveBoxFilter(Method initProviders) {
+        if (initProviders == null) {
+            return;
+        }
         String boxProvider = APP + "main.playpage.audioplaypage.components.others.interactivebox.";
         try {
-            Field providers = Class.forName(APP + interactiveBox, false, loader).getDeclaredField("x");
-            providers.setAccessible(true);
-            hookTarget(loader, interactiveBox, "V", chain -> {
+            Field providers = findMapField(initProviders.getDeclaringClass(), "x");
+            if (providers == null) {
+                return;
+            }
+            hook(initProviders).setExceptionMode(ExceptionMode.PROTECTIVE).intercept(chain -> {
                 Object result = chain.proceed();
                 Map<?, ?> registered = (Map<?, ?>) providers.get(chain.getThisObject());
                 if (registered != null) {
@@ -803,9 +1120,34 @@ public final class PopupControl extends XposedModule {
                 }
                 return result;
             });
-        } catch (ReflectiveOperationException | RuntimeException | LinkageError ex) {
+        } catch (RuntimeException | LinkageError ex) {
             Log.e(TAG, "Could not resolve listen reward interactive box providers", ex);
         }
+    }
+
+    private static Field findMapField(Class<?> owner, String preferredName) {
+        try {
+            Field preferred = owner.getDeclaredField(preferredName);
+            if (Map.class.isAssignableFrom(preferred.getType())) {
+                preferred.setAccessible(true);
+                return preferred;
+            }
+        } catch (NoSuchFieldException ignored) {
+            // Fall through to scan for a unique Map field.
+        }
+        Field unique = null;
+        for (Field field : owner.getDeclaredFields()) {
+            if (Map.class.isAssignableFrom(field.getType())) {
+                if (unique != null) {
+                    return null;
+                }
+                unique = field;
+            }
+        }
+        if (unique != null) {
+            unique.setAccessible(true);
+        }
+        return unique;
     }
 
     private static void removeRewardBox(Map<?, ?> providers, int key, String type) {
@@ -828,39 +1170,42 @@ public final class PopupControl extends XposedModule {
         }, APP + argumentType);
     }
 
-    private void installMineHooksOnEntry(ClassLoader loader) {
+    private void installMineHooksOnEntry(ClassLoader loader, Runnable installer) {
         AtomicBoolean installedMineHooks = new AtomicBoolean();
         try {
             Method onCreate = method(loader, MINE, "onCreate", Bundle.class);
             hook(onCreate).setExceptionMode(ExceptionMode.PROTECTIVE).intercept(chain -> {
                 if (installedMineHooks.compareAndSet(false, true)) {
-                    disableMinePromotions(loader);
+                    installer.run();
                     Log.i(TAG, "Installed My Page hooks on entry");
                 }
                 return chain.proceed();
             });
         } catch (ReflectiveOperationException | RuntimeException | LinkageError ex) {
             Log.w(TAG, "Could not defer My Page hooks", ex);
-            disableMinePromotions(loader);
+            installer.run();
         }
     }
 
-    private void disableMinePromotions(ClassLoader loader) {
+    private void disableMinePromotionsVerified(ClassLoader loader) {
         replace(loader, MINE, "R", null, "My Page satisfaction survey", APP + MINE);
-        String manager = "main.mine.a.b";
+        String manager = "main.mine.a.c";
         String fragment = APP + "host.fragment.BaseFragment2";
-        replace(loader, "host.model.account.HomePageModelNew", "getWidgetBanner", null,
-                "My Page VIP checkout campaign data");
         replace(loader, manager, "a", null, "My Page native ad request",
                 ViewGroup.class, ViewGroup.class, fragment);
         replace(loader, manager, "a", null, "My Page free-listening campaign request",
-                ViewGroup.class, fragment);
+                ViewGroup.class, fragment, Runnable.class);
         replace(loader, manager, "a", null, "My Page free-listening campaign delivery",
                 ViewGroup.class, fragment, APP + "host.model.freelisten.MyPageDisplayInfo",
                 APP + "host.manager.freeListen.b");
         replace(loader, manager, "a", null, "My Page welfare campaign delivery",
                 ViewGroup.class, fragment, APP + "host.model.freelisten.MyPageWelfareInfo");
+        installPlainMineModelFilters(loader);
+    }
 
+    private void installPlainMineModelFilters(ClassLoader loader) {
+        replace(loader, "host.model.account.HomePageModelNew", "getWidgetBanner", null,
+                "My Page VIP checkout campaign data");
         try {
             MinePagePromotions promotions = new MinePagePromotions(loader);
             hookTarget(loader, "host.model.account.HomePageModelNew", "getServiceModule", chain -> {
@@ -876,23 +1221,30 @@ public final class PopupControl extends XposedModule {
     }
 
     private void disableHomeFeedPromotions(ClassLoader loader) {
-        String manager = "main.fragment.find.child.staggered.i";
+        String manager = "main.fragment.find.child.staggered.m";
         String callback = APP + "opensdk.datatrasfer.d";
-        replace(loader, manager, "A", null, "home new-user gift pendant request");
-        replace(loader, manager, "B", null, "home VIP renewal card request");
+        replace(loader, manager, "B", null, "home new-user gift pendant request");
+        replace(loader, manager, "C", null, "home VIP renewal card request");
         replace(loader, "host.manager.ad.s", "d", null, "home promotion preview");
         prepareCaller(loader, manager, "a", boolean.class, boolean.class, boolean.class,
                 boolean.class, callback);
+        installHomeFeedFilter(loader,
+                methodOrNull(loader, manager, "a", ArrayList.class, List.class, boolean.class));
+        prepareCaller(loader, "main.fragment.find.child.staggered.RecommendFragmentStaggered", "K");
+    }
+
+    private void installHomeFeedFilter(ClassLoader loader, Method feedAddMethod) {
+        if (feedAddMethod == null) {
+            return;
+        }
         try {
             HomeFeedPromotions promotions = new HomeFeedPromotions(loader);
-            hookTarget(loader, manager, "a", chain -> {
+            hook(feedAddMethod).setExceptionMode(ExceptionMode.PROTECTIVE).intercept(chain -> {
                 List<?> items = (List<?>) chain.getArg(1);
                 List<?> filtered = promotions.filter(items);
                 return filtered == items ? chain.proceed()
                         : chain.proceed(new Object[] {chain.getArg(0), filtered, chain.getArg(2)});
-            }, ArrayList.class, List.class, boolean.class);
-            prepareCaller(loader, "main.fragment.find.child.staggered.RecommendFragmentStaggered",
-                    "G");
+            });
         } catch (ReflectiveOperationException | RuntimeException | LinkageError ex) {
             Log.e(TAG, "Could not initialize the home feed promotion filter", ex);
         }
@@ -901,7 +1253,7 @@ public final class PopupControl extends XposedModule {
     private void showCachedHomeBeforeRefresh(ClassLoader loader) {
         String staggered = "main.fragment.find.child.staggered.";
         String fragment = staggered + "RecommendFragmentStaggered";
-        String manager = staggered + "i";
+        String manager = staggered + "m";
         String model = "main.model.rec.RecommendModelNew";
         String callback = APP + "opensdk.datatrasfer.d";
         try {
@@ -910,7 +1262,7 @@ public final class PopupControl extends XposedModule {
             Method getView = load.getDeclaringClass().getMethod("getView");
             Field controller = load.getDeclaringClass().getDeclaredField("h");
             controller.setAccessible(true);
-            Method cached = method(loader, manager, "j");
+            Method cached = method(loader, manager, "k");
             Method headers = method(loader, model, "getHeader");
             Method body = method(loader, model, "getBody");
             Method refresh = method(loader, manager, "a", boolean.class, boolean.class,
@@ -977,7 +1329,6 @@ public final class PopupControl extends XposedModule {
                     }
                 }
             });
-            // ART may inline the default-argument bridge into the fragment.
             prepareCaller(loader, fragment, "loadData");
             prepareCaller(loader, manager, "a", boolean.class, boolean.class, boolean.class,
                     callback);
@@ -1045,15 +1396,33 @@ public final class PopupControl extends XposedModule {
         }
     }
 
-    private void installConsentHook(ClassLoader loader) {
-        String manager = "host.manager.a.e";
-        String activityClass = APP + "host.activity.base.BaseFragmentActivity2";
-        String callbackClass = APP + "framework.a.a";
+    private static Method findConsentProceedMethod(Method originalDialog) {
+        Class<?>[] expectedParams = originalDialog.getParameterTypes();
+        Method found = null;
+        for (Method candidate : originalDialog.getDeclaringClass().getDeclaredMethods()) {
+            if (candidate.isSynthetic()
+                    && java.lang.reflect.Modifier.isStatic(candidate.getModifiers())
+                    && candidate.getReturnType() == void.class
+                    && Arrays.equals(candidate.getParameterTypes(), expectedParams)) {
+                if (found != null) {
+                    return null;
+                }
+                found = candidate;
+            }
+        }
+        if (found != null) {
+            found.setAccessible(true);
+        }
+        return found;
+    }
+
+    private void installConsentHook(ClassLoader loader, Method agree, Method originalDialog,
+            Method proceed) {
+        if (agree == null || originalDialog == null || proceed == null) {
+            return;
+        }
         try {
-            Method agree = method(loader, "host.fragment.other.PrivacyPolicyDialogFragment", "a");
-            Method proceed = method(loader, manager, "e", activityClass, callbackClass);
-            Method originalDialog = method(loader, manager, "c", activityClass, callbackClass);
-            hookTarget(loader, manager, "c", chain -> {
+            hook(originalDialog).setExceptionMode(ExceptionMode.PROTECTIVE).intercept(chain -> {
                 Activity activity = (Activity) chain.getArg(0);
                 Object controller = chain.getThisObject();
                 Object callback = chain.getArg(1);
@@ -1076,8 +1445,8 @@ public final class PopupControl extends XposedModule {
                     }
                 });
                 return scheduled ? null : chain.proceed();
-            }, activityClass, callbackClass);
-        } catch (ReflectiveOperationException | RuntimeException | LinkageError ex) {
+            });
+        } catch (RuntimeException | LinkageError ex) {
             Log.e(TAG, "Could not locate the first-run consent flow", ex);
         }
     }
@@ -1109,6 +1478,16 @@ public final class PopupControl extends XposedModule {
         }
     }
 
+    private static Method methodOrNull(ClassLoader loader, String owner, String name,
+            Object... parameterTypes) {
+        try {
+            return method(loader, owner, name, parameterTypes);
+        } catch (ReflectiveOperationException | LinkageError ex) {
+            Log.w(TAG, "Could not resolve " + owner + "." + name, ex);
+            return null;
+        }
+    }
+
     private static Method method(ClassLoader loader, String owner, String name,
             Object... parameterTypes) throws ReflectiveOperationException {
         Class<?>[] types = new Class<?>[parameterTypes.length];
@@ -1122,6 +1501,29 @@ public final class PopupControl extends XposedModule {
         return method;
     }
 
+    private static Field fieldOrNull(Class<?> owner, String name) {
+        try {
+            Field field = owner.getDeclaredField(name);
+            field.setAccessible(true);
+            return field;
+        } catch (NoSuchFieldException ex) {
+            Log.w(TAG, "Could not resolve field " + owner.getName() + "." + name);
+            return null;
+        }
+    }
+
+    private static View getView(Object owner, Field field) {
+        if (owner == null || field == null) {
+            return null;
+        }
+        try {
+            Object value = field.get(owner);
+            return value instanceof View ? (View) value : null;
+        } catch (IllegalAccessException ex) {
+            return null;
+        }
+    }
+
     private static View viewField(Object owner, String name) throws ReflectiveOperationException {
         Field field = owner.getClass().getDeclaredField(name);
         field.setAccessible(true);
@@ -1129,6 +1531,9 @@ public final class PopupControl extends XposedModule {
     }
 
     private static void hideEntryView(View entry) {
+        if (entry == null) {
+            return;
+        }
         entry.setVisibility(View.GONE);
         entry.setOnClickListener(null);
         entry.setClickable(false);

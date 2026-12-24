@@ -1,8 +1,8 @@
 [CmdletBinding()]
 param(
     [string]$AndroidSdk = $env:ANDROID_SDK_ROOT,
-    [string]$Platform = 'android-37.0',
-    [string]$BuildToolsVersion = '36.0.0',
+    [string]$Platform,
+    [string]$BuildToolsVersion,
     [string]$SigningKey,
     [string]$SigningAlias,
     [string]$SigningPasswordFile,
@@ -20,6 +20,44 @@ if (!$AndroidSdk -and $env:LOCALAPPDATA) {
 }
 if (!$AndroidSdk) {
     throw 'Set ANDROID_SDK_ROOT or pass -AndroidSdk.'
+}
+
+if (!$Platform) {
+    $platformsDir = Join-Path $AndroidSdk 'platforms'
+    if (Test-Path -LiteralPath $platformsDir -PathType Container) {
+        $detectedPlatform = Get-ChildItem -LiteralPath $platformsDir -Directory |
+            Where-Object { Test-Path -LiteralPath (Join-Path $_.FullName 'android.jar') -PathType Leaf } |
+            Sort-Object {
+                if ($_.Name -match '^android-(\d+)(?:\.(\d+))?') {
+                    [int]$Matches[1] * 100 + $(if ($Matches[2]) { [int]$Matches[2] } else { 0 })
+                } else { 0 }
+            } -Descending |
+            Select-Object -First 1 -ExpandProperty Name
+        if ($detectedPlatform) {
+            $Platform = $detectedPlatform
+        }
+    }
+    if (!$Platform) {
+        $Platform = 'android-35'
+    }
+}
+
+if (!$BuildToolsVersion) {
+    $btDir = Join-Path $AndroidSdk 'build-tools'
+    if (Test-Path -LiteralPath $btDir -PathType Container) {
+        $detectedBt = Get-ChildItem -LiteralPath $btDir -Directory |
+            Where-Object { Test-Path -LiteralPath (Join-Path $_.FullName 'aapt2.exe') -PathType Leaf } |
+            Sort-Object {
+                try { [version]($_.Name -replace '-.*$', '') } catch { [version]'0.0.0' }
+            } -Descending |
+            Select-Object -First 1 -ExpandProperty Name
+        if ($detectedBt) {
+            $BuildToolsVersion = $detectedBt
+        }
+    }
+    if (!$BuildToolsVersion) {
+        $BuildToolsVersion = '35.0.0'
+    }
 }
 if ($DexKitNativeDir) {
     $DexKitNativeDir = (Resolve-Path -LiteralPath $DexKitNativeDir).Path

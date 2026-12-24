@@ -1,0 +1,120 @@
+name: Build & Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag name (e.g. v3.0)'
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Ensure Android SDK platform and build-tools
+        shell: pwsh
+        run: |
+          $sdk = $env:ANDROID_SDK_ROOT
+          if (!$sdk) { $sdk = $env:ANDROID_HOME }
+          Write-Host "ANDROID_SDK_ROOT=$sdk"
+          $hasPlatform = (Test-Path "$sdk\platforms") -and (Get-ChildItem "$sdk\platforms" -Directory | Where-Object { Test-Path "$($_.FullName)\android.jar" } | Select-Object -First 1)
+          $hasBt = (Test-Path "$sdk\build-tools") -and (Get-ChildItem "$sdk\build-tools" -Directory | Where-Object { Test-Path "$($_.FullName)\aapt2.exe" } | Select-Object -First 1)
+          if (!$hasPlatform -or !$hasBt) {
+            $sdkmanager = "$sdk\cmdline-tools\latest\bin\sdkmanager.bat"
+            if (Test-Path $sdkmanager) {
+              "y`ny`ny`n" | & $sdkmanager "platforms;android-35" "build-tools;35.0.0"
+            }
+          }
+          Get-ChildItem "$sdk\platforms" -Directory | Select-Object Name
+          Get-ChildItem "$sdk\build-tools" -Directory | Select-Object Name
+
+      - name: Build and sign APK
+        shell: pwsh
+        env:
+          SIGNING_KEY_BASE64: ${{ secrets.SIGNING_KEY_BASE64 }}
+          SIGNING_ALIAS: ${{ secrets.SIGNING_ALIAS }}
+          SIGNING_PASSWORD: ${{ secrets.SIGNING_PASSWORD }}
+        run: |
+          New-Item -ItemType Directory -Force -Path ".build" | Out-Null
+          $ksPath = ".build\release.jks"
+          $passPath = ".build\release.pass"
+          if ($env:SIGNING_KEY_BASE64 -and $env:SIGNING_ALIAS -and $env:SIGNING_PASSWORD) {
+            [IO.File]::WriteAllBytes((Join-Path (Get-Location) $ksPath), [Convert]::FromBase64String($env:SIGNING_KEY_BASE64))
+            Set-Content -LiteralPath $passPath -Value $env:SIGNING_PASSWORD -NoNewline
+            $alias = $env:SIGNING_ALIAS
+            Write-Host "Using repository signing secrets."
+          } else {
+            $alias = "qomolangma"
+            $pass = "qomolangma-release"
+            Set-Content -LiteralPath $passPath -Value $pass -NoNewline
+            keytool -genkeypair -v -keystore $ksPath -alias $alias -keyalg RSA -keysize 2048 -validity 10000 -storepass $pass -keypass $pass -dname "CN=Qomolangma, O=Lovest20018, C=CN"
+            Write-Host "Generated CI signing key (configure SIGNING_KEY_BASE64/SIGNING_ALIAS/SIGNING_PASSWORD secrets for stable upgrades)."
+          }
+
+          .\build.ps1 -SigningKey $ksPath -SigningAlias $alias -SigningPasswordFile $passPath
+
+          $tag = if ($env:GITHUB_REF_TYPE -eq 'tag') {
+            $env:GITHUB_REF_NAME
+          } elseif ('${{ inputs.tag }}') {
+            '${{ inputs.tag }}'
+          } else {
+            'v3.0'
+          }
+          "RELEASE_TAG=$tag" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+          New-Item -ItemType Directory -Force -Path "release" | Out-Null
+          $apkName = "Qomolangma-$tag.apk"
+          Copy-Item -LiteralPath "out\Qomolangma.apk" -Destination "release\$apkName" -Force
+          Copy-Item -LiteralPath "out\mapping.txt" -Destination "release\mapping-$tag.txt" -Force
+          $hash = (Get-FileHash -LiteralPath "release\$apkName" -Algorithm SHA256).Hash
+          "$hash  $apkName" | Set-Content -LiteralPath "release\SHA256SUMS.txt" -Encoding UTF8
+          Get-ChildItem "release" | Format-Table Name, Length -AutoSize
+
+      - name: Publish GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = $env:RELEASE_TAG
+          $notes = @'
+          ## 珠穆朗玛（Qomolangma）__TAG__
+
+          ### 更新内容
+          - 完整适配喜马拉雅 **10.0.0.3（10835）**，并移除版本号硬限制以兼容后续版本（明文通用 Hook + 38 条 DexKit 动态规则，支持主进程与 `:player` 进程）
+          - 在 `CommercialDialogProvider` 统一拦截全部 26 个 `CommercialFrequencyControlDialog_*` 模板、未来新增模板及 RN 动态商业化弹窗（仅放行付费卡点与音质/助眠提示）
+          - 修复开启「隐藏刷剧」「隐藏会员」底栏后可能出现的卡顿、默认选中隐藏 Tab、引导蒙层遮挡与播放键偏移问题
+          - 更新 `10.0.0.3` 全部 7 处混淆符号偏移（`host.manager.cg`、`opensdk.util.w`/`c`、首启播放栏延迟 Lambda、`HomePageFragment`、`staggered.m`、`main.mine.a.c`）
+
+          > 安装说明：需先卸载不同签名的旧版模块后再安装，然后在 LSPosed 中启用模块并勾选「喜马拉雅」，彻底强退重开喜马拉雅生效。
+          '@.Replace('__TAG__', $tag)
+          $notesFile = ".build\release-notes.md"
+          Set-Content -LiteralPath $notesFile -Value $notes -Encoding UTF8
+
+          $prevEap = $ErrorActionPreference
+          $ErrorActionPreference = 'Continue'
+          gh release view $tag *> $null
+          $exists = ($LASTEXITCODE -eq 0)
+          $ErrorActionPreference = $prevEap
+
+          if ($exists) {
+            gh release upload $tag "release\Qomolangma-$tag.apk" "release\mapping-$tag.txt" "release\SHA256SUMS.txt" --clobber
+            gh release edit $tag --title "Qomolangma $tag" --notes-file $notesFile
+          } else {
+            gh release create $tag "release\Qomolangma-$tag.apk" "release\mapping-$tag.txt" "release\SHA256SUMS.txt" --title "Qomolangma $tag" --notes-file $notesFile
+          }
