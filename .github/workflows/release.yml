@@ -138,11 +138,14 @@ jobs:
           }
 
       - name: Sync release to Xposed-Modules-Repo
-        if: ${{ secrets.LSPOSED_REPO_TOKEN != '' }}
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.LSPOSED_REPO_TOKEN }}
         run: |
+          if (-not $env:GH_TOKEN) {
+            Write-Host "LSPOSED_REPO_TOKEN is not configured; skipping Xposed-Modules-Repo sync."
+            exit 0
+          }
           $tag = $env:RELEASE_TAG
           $lspTag = $env:LSPOSED_TAG
           $lspRepo = "Xposed-Modules-Repo/$($env:PACKAGE_NAME)"
