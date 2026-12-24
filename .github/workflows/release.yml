@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag name (e.g. v3.0)'
+        description: 'Release tag name (e.g. v3.1)'
         required: false
         type: string
 
@@ -74,12 +74,12 @@ jobs:
           } elseif ('${{ inputs.tag }}') {
             '${{ inputs.tag }}'
           } else {
-            'v3.0'
+            'v3.1'
           }
           "RELEASE_TAG=$tag" | Out-File -FilePath $env:GITHUB_ENV -Append
 
           New-Item -ItemType Directory -Force -Path "release" | Out-Null
-          $apkName = "Qomolangma-$tag.apk"
+          $apkName = "Qomolangma-Plus-$tag.apk"
           Copy-Item -LiteralPath "out\Qomolangma.apk" -Destination "release\$apkName" -Force
           Copy-Item -LiteralPath "out\mapping.txt" -Destination "release\mapping-$tag.txt" -Force
           $hash = (Get-FileHash -LiteralPath "release\$apkName" -Algorithm SHA256).Hash
@@ -93,15 +93,16 @@ jobs:
         run: |
           $tag = $env:RELEASE_TAG
           $notes = @'
-          ## 珠穆朗玛（Qomolangma）__TAG__
+          ## 珠穆朗玛 Plus（Qomolangma Plus）__TAG__
 
-          ### 更新内容
-          - 完整适配喜马拉雅 **10.0.0.3（10835）**，并移除版本号硬限制以兼容后续版本（明文通用 Hook + 38 条 DexKit 动态规则，支持主进程与 `:player` 进程）
+          ### 本次更新
+          - 模块正式更名为 **珠穆朗玛 Plus（Qomolangma Plus）**，并在全分辨率与 Adaptive 图标下新增专属雪峰声波 Logo
+          - 迁移至独立包名 `io.github.lovest20018.qomolangma`，与上游原版包名完全独立，在 LSPosed 仓库与模块列表中可清晰区分
+          - 完整适配喜马拉雅 **10.0.0.3（10835）**，移除了版本硬限制（明文通用 Hook + 38 条 DexKit 动态规则，支持主进程与 `:player` 进程）
           - 在 `CommercialDialogProvider` 统一拦截全部 26 个 `CommercialFrequencyControlDialog_*` 模板、未来新增模板及 RN 动态商业化弹窗（仅放行付费卡点与音质/助眠提示）
           - 修复开启「隐藏刷剧」「隐藏会员」底栏后可能出现的卡顿、默认选中隐藏 Tab、引导蒙层遮挡与播放键偏移问题
-          - 更新 `10.0.0.3` 全部 7 处混淆符号偏移（`host.manager.cg`、`opensdk.util.w`/`c`、首启播放栏延迟 Lambda、`HomePageFragment`、`staggered.m`、`main.mine.a.c`）
 
-          > 安装说明：需先卸载不同签名的旧版模块后再安装，然后在 LSPosed 中启用模块并勾选「喜马拉雅」，彻底强退重开喜马拉雅生效。
+          > 安装说明：本版本更换了独立包名 `io.github.lovest20018.qomolangma`。安装前建议先停用或卸载原包名 `com.daxiaamu.xposed.qomolangma` 以避免重复 Hook；安装后在 LSPosed 中启用「珠穆朗玛 Plus」并勾选「喜马拉雅」，彻底强退重开喜马拉雅生效。
           '@.Replace('__TAG__', $tag)
           $notesFile = ".build\release-notes.md"
           Set-Content -LiteralPath $notesFile -Value $notes -Encoding UTF8
@@ -113,8 +114,8 @@ jobs:
           $ErrorActionPreference = $prevEap
 
           if ($exists) {
-            gh release upload $tag "release\Qomolangma-$tag.apk" "release\mapping-$tag.txt" "release\SHA256SUMS.txt" --clobber
-            gh release edit $tag --title "Qomolangma $tag" --notes-file $notesFile
+            gh release upload $tag "release\Qomolangma-Plus-$tag.apk" "release\mapping-$tag.txt" "release\SHA256SUMS.txt" --clobber
+            gh release edit $tag --title "Qomolangma Plus $tag" --notes-file $notesFile
           } else {
-            gh release create $tag "release\Qomolangma-$tag.apk" "release\mapping-$tag.txt" "release\SHA256SUMS.txt" --title "Qomolangma $tag" --notes-file $notesFile
+            gh release create $tag "release\Qomolangma-Plus-$tag.apk" "release\mapping-$tag.txt" "release\SHA256SUMS.txt" --title "Qomolangma Plus $tag" --notes-file $notesFile
           }

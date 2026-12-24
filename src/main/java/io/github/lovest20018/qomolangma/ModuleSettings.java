@@ -1,4 +1,4 @@
-package com.daxiaamu.xposed.qomolangma;
+package io.github.lovest20018.qomolangma;
 
 import android.app.Application;
 import android.content.SharedPreferences;

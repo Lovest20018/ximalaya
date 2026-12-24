@@ -1,14 +1,14 @@
--keep,allowoptimization class com.daxiaamu.xposed.qomolangma.PopupControl {
+-keep,allowoptimization class io.github.lovest20018.qomolangma.PopupControl {
     public <init>();
     public void onModuleLoaded(io.github.libxposed.api.XposedModuleInterface$ModuleLoadedParam);
     public void onPackageReady(io.github.libxposed.api.XposedModuleInterface$PackageReadyParam);
 }
 
--keep,allowoptimization class com.daxiaamu.xposed.qomolangma.ModuleSettings {
+-keep,allowoptimization class io.github.lovest20018.qomolangma.ModuleSettings {
     public <init>();
 }
 
--keep,allowoptimization class com.daxiaamu.xposed.qomolangma.SettingsActivity {
+-keep,allowoptimization class io.github.lovest20018.qomolangma.SettingsActivity {
     public <init>();
 }
 

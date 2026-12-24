@@ -164,7 +164,7 @@ try {
         }
     }
 
-    $sourceDir = 'src/main/java/com/daxiaamu/xposed/qomolangma'
+    $sourceDir = 'src/main/java/io/github/lovest20018/qomolangma'
     $javaFiles = (Get-ChildItem -LiteralPath $sourceDir -File -Filter '*.java').FullName
     $classpath = "$run/android.jar;$run/api.jar;$run/service.jar;$run/interface.jar;$run/dexkit.jar;$run/kotlin.jar;$run/annotations.jar"
     Invoke-BuildTool 'javac' (@('--release', '8', '-Xlint:-options', '-encoding', 'UTF-8',
