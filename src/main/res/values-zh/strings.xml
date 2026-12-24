@@ -1,4 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">珠穆朗玛 Plus</string>
+    <string name="module_description">喜马拉雅净化模块：跳过开屏与商业频控弹窗、清理推广横幅、自定义隐藏底栏，适配 10.0.0.3+。</string>
 </resources>

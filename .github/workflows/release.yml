@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag name (e.g. v3.1)'
+        description: 'Release tag name (e.g. v3.2)'
         required: false
         type: string
 
@@ -63,7 +63,7 @@ jobs:
             $alias = "qomolangma"
             $pass = "qomolangma-release"
             Set-Content -LiteralPath $passPath -Value $pass -NoNewline
-            keytool -genkeypair -v -keystore $ksPath -alias $alias -keyalg RSA -keysize 2048 -validity 10000 -storepass $pass -keypass $pass -dname "CN=Qomolangma, O=Lovest20018, C=CN"
+            keytool -genkeypair -v -keystore $ksPath -alias $alias -keyalg RSA -keysize 2048 -validity 10000 -storepass $pass -keypass $pass -dname "CN=Qomolangma Plus, O=Lovest20018, C=CN"
             Write-Host "Generated CI signing key (configure SIGNING_KEY_BASE64/SIGNING_ALIAS/SIGNING_PASSWORD secrets for stable upgrades)."
           }
 
@@ -74,7 +74,7 @@ jobs:
           } elseif ('${{ inputs.tag }}') {
             '${{ inputs.tag }}'
           } else {
-            'v3.1'
+            'v3.2'
           }
           "RELEASE_TAG=$tag" | Out-File -FilePath $env:GITHUB_ENV -Append
 
@@ -96,11 +96,10 @@ jobs:
           ## 珠穆朗玛 Plus（Qomolangma Plus）__TAG__
 
           ### 本次更新
-          - 模块正式更名为 **珠穆朗玛 Plus（Qomolangma Plus）**，并在全分辨率与 Adaptive 图标下新增专属雪峰声波 Logo
-          - 迁移至独立包名 `io.github.lovest20018.qomolangma`，与上游原版包名完全独立，在 LSPosed 仓库与模块列表中可清晰区分
-          - 完整适配喜马拉雅 **10.0.0.3（10835）**，移除了版本硬限制（明文通用 Hook + 38 条 DexKit 动态规则，支持主进程与 `:player` 进程）
-          - 在 `CommercialDialogProvider` 统一拦截全部 26 个 `CommercialFrequencyControlDialog_*` 模板、未来新增模板及 RN 动态商业化弹窗（仅放行付费卡点与音质/助眠提示）
-          - 修复开启「隐藏刷剧」「隐藏会员」底栏后可能出现的卡顿、默认选中隐藏 Tab、引导蒙层遮挡与播放键偏移问题
+          - 全新美化设置页 UI：深邃雪峰蓝品牌头图卡片、LSPosed 实时连接状态徽章、分组圆角卡片、整行涟漪点击开关、内置净化能力清单、点击复制包名，全面适配浅色与深色模式及全面屏沉浸式状态栏
+          - 补充 LSPosed 模块列表简介（`android:description`）与签名证书主体信息（`CN=Qomolangma Plus, O=Lovest20018`）
+          - 模块独立名称 **珠穆朗玛 Plus（Qomolangma Plus）**、独立包名 `io.github.lovest20018.qomolangma` 及雪峰声波自适应 Logo
+          - 完整适配喜马拉雅 **10.0.0.3（10835）** 及后续版本（统一拦截 26+ 频控弹窗与 RN 商业化弹窗、修复底栏隐藏卡顿问题）
 
           > 安装说明：本版本更换了独立包名 `io.github.lovest20018.qomolangma`。安装前建议先停用或卸载原包名 `com.daxiaamu.xposed.qomolangma` 以避免重复 Hook；安装后在 LSPosed 中启用「珠穆朗玛 Plus」并勾选「喜马拉雅」，彻底强退重开喜马拉雅生效。
           '@.Replace('__TAG__', $tag)

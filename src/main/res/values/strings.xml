@@ -1,4 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">Qomolangma Plus</string>
+    <string name="module_description">LSPosed module for Ximalaya: skips splash ads and commercial pop-ups, cleans promotions, and customizes bottom tabs.</string>
 </resources>
